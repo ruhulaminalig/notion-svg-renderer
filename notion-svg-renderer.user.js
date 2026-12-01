@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Notion SVG Code Block Renderer
 // @namespace    http://tampermonkey.net/
-// @version      2026-04-16.4
-// @description  Render <svg> code blocks in Notion without touching Notion's DOM
+// @version      2026-04-16.5
+// @description  Jitter-free SVG renderer for Notion code blocks
 // @author       You
 // @match        https://app.notion.com/*
 // @match        https://www.notion.so/*
@@ -12,8 +12,7 @@
 (function () {
   'use strict';
 
-  // Mount overlay + dynamic <style> on <html> (outside <body> / #notion-app)
-  // so Notion's MutationObserver never reverts our changes.
+  // Mount overlay + <style> on <html> (outside <body> / #notion-app)
   const overlayRoot = document.createElement('div');
   overlayRoot.id = 'tm-svg-overlay-root';
   overlayRoot.style.cssText =
@@ -25,24 +24,21 @@
   document.documentElement.appendChild(hideStyleEl);
   document.documentElement.appendChild(overlayRoot);
 
-  // Track host -> state in JS (zero attributes added to Notion DOM)
   const cards = new Map();
   let lastStyleCss = '';
 
   function findSvgBlocks() {
     const found = new Map();
-    const candidates = new Set([
-      ...document.querySelectorAll('.notion-code-block, pre'),
-      ...Array.from(document.querySelectorAll('[data-block-id]')).filter(
-        (el) => !el.querySelector('[data-block-id]')
-      ),
-    ]);
+    // Query only code blocks (fast — avoids scanning every block on huge pages)
+    const nodes = document.querySelectorAll('.notion-code-block, pre');
 
-    for (const el of candidates) {
+    for (const el of nodes) {
       const host = el.closest('[data-block-id]') || el;
       if (found.has(host)) continue;
 
       const raw = (el.textContent || '').replace(/\u00A0/g, ' ');
+      if (!raw.includes('<svg')) continue;
+
       const match = raw.match(/<svg\b[\s\S]*?<\/svg>/i);
       if (!match) continue;
 
@@ -58,45 +54,52 @@
   function updateHideStyles() {
     const rules = [];
     for (const [host, state] of cards.entries()) {
-      if (state.collapsed) continue;
+      if (state.collapsed || state.height <= 40) continue;
       const blockId = host.getAttribute('data-block-id');
       if (!blockId) continue;
 
-      const h = Math.ceil(state.card.offsetHeight);
-      if (h > 20) {
-        // Shrink the Notion block to match the diagram card height & hide all raw code inside it
-        rules.push(`
-          [data-block-id="${blockId}"] {
-            height: ${h}px !important;
-            min-height: ${h}px !important;
-            max-height: ${h}px !important;
-            overflow: hidden !important;
-          }
-          [data-block-id="${blockId}"] > * {
-            opacity: 0 !important;
-            pointer-events: none !important;
-          }
-        `);
-      }
+      rules.push(`
+        [data-block-id="${blockId}"] {
+          height: ${state.height}px !important;
+          min-height: ${state.height}px !important;
+          max-height: ${state.height}px !important;
+          overflow: hidden !important;
+        }
+        [data-block-id="${blockId}"] > * {
+          opacity: 0 !important;
+          pointer-events: none !important;
+        }
+      `);
     }
 
     const css = rules.join('\n');
     if (css !== lastStyleCss) {
       lastStyleCss = css;
       hideStyleEl.textContent = css;
-      // Reposition cards since blocks below may have shifted up/down
-      requestAnimationFrame(positionCards);
+      schedulePosition();
     }
   }
 
-  const cardResizeObserver = new ResizeObserver(() => {
-    updateHideStyles();
+  const cardResizeObserver = new ResizeObserver((entries) => {
+    let changed = false;
+    for (const entry of entries) {
+      for (const state of cards.values()) {
+        if (state.card !== entry.target || state.collapsed) continue;
+        const h = Math.ceil(entry.borderBoxSize?.[0]?.blockSize || state.card.offsetHeight);
+        // Never overwrite cached height with 0 — prevents scroll-offscreen height snapping!
+        if (h > 40 && Math.abs(h - state.height) > 1) {
+          state.height = h;
+          changed = true;
+        }
+      }
+    }
+    if (changed) updateHideStyles();
   });
 
   function createCard(host) {
     const card = document.createElement('div');
     card.style.cssText =
-      'position:absolute;pointer-events:auto;box-sizing:border-box;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 4px 14px rgba(15,23,42,0.08);padding:10px 12px;';
+      'position:absolute;top:0;left:0;will-change:transform;pointer-events:auto;box-sizing:border-box;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 4px 14px rgba(15,23,42,0.08);padding:10px 12px;';
 
     const bar = document.createElement('div');
     bar.style.cssText =
@@ -116,7 +119,17 @@
     canvas.style.cssText = 'width:100%;overflow-x:auto;';
     const shadow = canvas.attachShadow({ mode: 'open' });
 
-    const state = { card, shadow, canvas, btn, title, lastSvg: '', collapsed: false };
+    const state = {
+      card,
+      shadow,
+      canvas,
+      btn,
+      title,
+      lastSvg: '',
+      lastWidth: 0,
+      height: 0,
+      collapsed: false,
+    };
 
     btn.addEventListener('click', () => {
       state.collapsed = !state.collapsed;
@@ -124,8 +137,14 @@
       title.style.display = state.collapsed ? 'none' : 'inline';
       bar.style.marginBottom = state.collapsed ? '0' : '8px';
       btn.textContent = state.collapsed ? 'Hide Code (Show SVG)' : 'Show Code';
+
+      if (!state.collapsed) {
+        // Re-measure synchronously once when expanding back to diagram
+        const h = Math.ceil(card.offsetHeight);
+        if (h > 40) state.height = h;
+      }
       updateHideStyles();
-      positionCards();
+      schedulePosition();
     });
 
     bar.appendChild(title);
@@ -155,79 +174,117 @@
   }
 
   function positionCards() {
+    // 1. Batch ALL layout reads first (zero forced reflows)
+    const batch = [];
+    const vh = window.innerHeight;
+
     for (const [host, state] of cards.entries()) {
       if (!host.isConnected) {
+        batch.push({ host, state, remove: true });
+        continue;
+      }
+      const rect = host.getBoundingClientRect();
+      batch.push({ host, state, rect, remove: false });
+    }
+
+    // 2. Batch ALL style writes second (GPU transform only)
+    for (const item of batch) {
+      const { host, state, rect, remove } = item;
+      if (remove) {
         cardResizeObserver.unobserve(state.card);
         state.card.remove();
         cards.delete(host);
         continue;
       }
 
-      const rect = host.getBoundingClientRect();
-      if (rect.width < 20 || rect.bottom < 45 || rect.top > window.innerHeight) {
-        state.card.style.display = 'none';
+      const offscreen = rect.width < 20 || rect.bottom < 45 || rect.top > vh;
+      if (offscreen) {
+        // Use visibility:hidden (NOT display:none) so height stays intact while offscreen
+        state.card.style.visibility = 'hidden';
+        state.card.style.pointerEvents = 'none';
         continue;
       }
 
-      state.card.style.display = 'block';
+      state.card.style.visibility = 'visible';
+      state.card.style.pointerEvents = 'auto';
+
       if (state.collapsed) {
-        state.card.style.width = 'auto';
-        state.card.style.left = `${Math.max(8, rect.right - 148)}px`;
-        state.card.style.top = `${Math.max(4, rect.top - 45 + 6)}px`;
+        if (state.lastWidth !== -1) {
+          state.lastWidth = -1;
+          state.card.style.width = 'auto';
+        }
+        const x = Math.round(Math.max(8, rect.right - 154));
+        const y = Math.round(Math.max(4, rect.top - 45 + 6));
+        state.card.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       } else {
-        state.card.style.width = `${rect.width}px`;
-        state.card.style.left = `${rect.left}px`;
-        state.card.style.top = `${rect.top - 45}px`;
+        const w = Math.round(rect.width);
+        if (state.lastWidth !== w) {
+          state.lastWidth = w;
+          state.card.style.width = `${w}px`;
+        }
+        const x = Math.round(rect.left);
+        const y = Math.round(rect.top - 45);
+        state.card.style.transform = `translate3d(${x}px, ${y}px, 0)`;
       }
     }
   }
 
   function sync() {
     const svgBlocks = findSvgBlocks();
+    let changed = false;
 
     for (const [host, state] of cards.entries()) {
       if (!svgBlocks.has(host)) {
         cardResizeObserver.unobserve(state.card);
         state.card.remove();
         cards.delete(host);
+        changed = true;
       }
     }
 
     for (const [host, svg] of svgBlocks.entries()) {
-      const state = cards.get(host) || createCard(host);
+      let state = cards.get(host);
+      if (!state) {
+        state = createCard(host);
+        changed = true;
+      }
       if (state.lastSvg !== svg) {
         state.lastSvg = svg;
         renderIntoShadow(state.shadow, svg);
+        changed = true;
       }
     }
 
-    positionCards();
-    updateHideStyles();
+    if (changed) {
+      positionCards();
+      updateHideStyles();
+    } else {
+      schedulePosition();
+    }
   }
 
   let syncTimer = null;
   const scheduleSync = () => {
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(sync, 200);
+    syncTimer = setTimeout(sync, 450);
   };
 
   let rafPending = false;
-  const schedulePosition = () => {
+  function schedulePosition() {
     if (rafPending) return;
     rafPending = true;
     requestAnimationFrame(() => {
       rafPending = false;
       positionCards();
     });
-  };
+  }
 
   new MutationObserver(scheduleSync).observe(document.body, {
     childList: true,
     subtree: true,
-    characterData: true,
   });
   window.addEventListener('scroll', schedulePosition, true);
   window.addEventListener('resize', schedulePosition);
-  setInterval(sync, 1500);
+  setInterval(sync, 3000);
   scheduleSync();
 })();
